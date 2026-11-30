@@ -2779,6 +2779,18 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
     }
 
     public function angelleye_ppcp_is_account_ready_to_paid($bool, $email) {
+        // The account sync runs on init, before PayPal for WooCommerce loads its PPCP functions.
+        if (!function_exists('angelleye_ppcp_account_ready_to_paid') && function_exists('angelleye_pfw_bootstrap_ppcp_runtime')) {
+            angelleye_pfw_bootstrap_ppcp_runtime();
+        }
+        if (!function_exists('angelleye_ppcp_account_ready_to_paid')) {
+            return $bool;
+        }
+        // The check creates a test order with the main account's own API credentials. A main account
+        // connected through PayPal onboarding has none, so the check cannot run; keep the vendor as is.
+        if (empty($this->client_id) || empty($this->secret_id)) {
+            return $bool;
+        }
         return angelleye_ppcp_account_ready_to_paid($this->is_sandbox, $this->client_id, $this->secret_id, $email);
     }
 
