@@ -204,6 +204,8 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             'value' => 'yes',
             'compare' => '='
         ));
+        // Leave out accounts PayPal reported as unable to receive payments.
+        array_push($args['meta_query'], Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::exclude_flagged_meta_query());
         $query = new WP_Query();
         $result = $query->query($args);
         $total_posts = $query->found_posts;
@@ -2552,7 +2554,14 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
         if ($session) {
             $found_merchant_id = (string) $session->get($session_key);
             if ('' !== $found_merchant_id) {
-                return $found_merchant_id;
+                $session_account = $session->get($session_key_account);
+                if (is_array($session_account) && !empty($session_account['multi_account_id']) && Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::is_flagged($session_account['multi_account_id'])) {
+                    // The account kept for this buyer was flagged since it was chosen; pick another one.
+                    $session->set($session_key, '');
+                    $session->set($session_key_account, '');
+                } else {
+                    return $found_merchant_id;
+                }
             }
         }
         $ppcp_accounts = get_option($option_key);
@@ -2569,6 +2578,11 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             }
             foreach ($ppcp_accounts as $key => $account) {
                 if (!empty($account['is_used'])) {
+                    continue;
+                }
+                // Skip accounts PayPal reported as unable to receive payments; keep them in the
+                // rotation list so they come back once the flag is cleared.
+                if ($key != 'default' && Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::is_flagged($key)) {
                     continue;
                 }
                 if ($key != 'default' && false === get_post_status($key)) {
@@ -3050,6 +3064,8 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             'value' => 'yes',
             'compare' => '='
         ));
+        // Keep the SDK merchant IDs in step with the payees chosen for the order.
+        array_push($args['meta_query'], Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::exclude_flagged_meta_query());
 
         $query = new WP_Query();
         $result = $query->query($args);

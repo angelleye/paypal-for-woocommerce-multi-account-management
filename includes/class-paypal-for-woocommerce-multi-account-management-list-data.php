@@ -116,6 +116,10 @@ class Paypal_For_Woocommerce_Multi_Account_Management_List_Data extends Paypal_F
                 }
 
             case 'status':
+                $account_issue_html = Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::status_column_html($item['ID']);
+                if ('' !== $account_issue_html) {
+                    return $account_issue_html;
+                }
                 $status = get_post_meta($item['ID'], 'woocommerce_paypal_express_enable', true);
                 $status_pf = get_post_meta($item['ID'], 'woocommerce_paypal_pro_payflow_enable', true);
                 $status_pal = get_post_meta($item['ID'], 'woocommerce_paypal_enable', true);
@@ -174,6 +178,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management_List_Data extends Paypal_F
                 'edit' => sprintf('<a href="%s">Edit</a>', esc_url(add_query_arg($edit_params, admin_url('admin.php')))),
                 'trash' => sprintf('<a href="%s">Trash</a>', esc_url(add_query_arg($trash_params, admin_url('admin.php')))),
             );
+            $actions = array_merge($actions, Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::row_actions($item['ID']));
         }
         return sprintf('%1$s <span style="color:silver">(id:%2$s)</span>%3$s', $item['title'], $item['ID'], $this->row_actions($actions)
         );
