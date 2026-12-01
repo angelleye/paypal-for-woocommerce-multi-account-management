@@ -1231,7 +1231,12 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                         $default_shippingamt = $default_shippingamt + $shippingamt;
                         $default_taxamt = $default_taxamt + $taxamt;
                         $default_discount = $default_discount + $discount_amt;
-                        $default_final_total = $default_final_total + AngellEYE_Gateway_Paypal::number_format($item_total + $shippingamt + $taxamt - $default_discount, $order);
+                        // Subtract this item's own discount, as the cart branch below does.
+                        // $default_discount is the running total for all default items so far;
+                        // subtracting it here took the earlier items' discounts off again on every
+                        // later item, so with two or more discounted items the default unit came
+                        // out too low (AMOUNT_MISMATCH) or negative (no payee resolved).
+                        $default_final_total = $default_final_total + AngellEYE_Gateway_Paypal::number_format($item_total + $shippingamt + $taxamt - $discount_amt, $order);
                         $default_item_total = $default_item_total + $item_total;
                         $loop = $loop + 1;
                     }
