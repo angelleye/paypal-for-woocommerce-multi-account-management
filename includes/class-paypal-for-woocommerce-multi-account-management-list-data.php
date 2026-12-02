@@ -159,13 +159,13 @@ class Paypal_For_Woocommerce_Multi_Account_Management_List_Data extends Paypal_F
 
     function column_title($item) {
         $edit_params = array('page' => 'wc-settings', 'tab' => 'multi_account_management', 'section' => 'add_edit_account', 'action' => 'edit', 'ID' => $item['ID']);
-        $delete_params = array('page' => 'wc-settings', 'tab' => 'multi_account_management', 'action' => 'delete', 'ID' => $item['ID']);
+        $delete_params = $this->get_account_action_params('delete', $item['ID']);
         $actions = array(
             'edit' => sprintf('<a href="%s">Edit</a>', esc_url(add_query_arg($edit_params, admin_url('admin.php')))),
             'delete' => sprintf('<a href="%s">Delete</a>', esc_url(add_query_arg($delete_params, admin_url('admin.php')))),
         );
-        $trash_params = array('page' => 'wc-settings', 'tab' => 'multi_account_management', 'action' => 'trash', 'ID' => $item['ID']);
-        $restore_params = array('page' => 'wc-settings', 'tab' => 'multi_account_management', 'action' => 'restore', 'ID' => $item['ID']);
+        $trash_params = $this->get_account_action_params('trash', $item['ID']);
+        $restore_params = $this->get_account_action_params('restore', $item['ID']);
 
         if ($this->isTrashedView()) {
             $actions = array(
@@ -224,22 +224,65 @@ class Paypal_For_Woocommerce_Multi_Account_Management_List_Data extends Paypal_F
         return $actions;
     }
 
+    /**
+     * Query args for a Trash / Delete / Restore row link, with a nonce tied to the
+     * action and the account.
+     */
+    private function get_account_action_params($action, $account_id) {
+        return array(
+            'page' => 'wc-settings',
+            'tab' => 'multi_account_management',
+            'action' => $action,
+            'ID' => $account_id,
+            '_wpnonce' => wp_create_nonce('pfwma_account_' . $action . '_' . absint($account_id)),
+        );
+    }
+
+    private function is_account($postId) {
+        return $postId > 0 && 'microprocessing' === get_post_type($postId);
+    }
+
     private function trashAccount($postId) {
-        wp_trash_post($postId);
+        if ($this->is_account($postId)) {
+            wp_trash_post($postId);
+        }
     }
 
     private function deleteAccount($postId) {
-        wp_delete_post($postId, true);
+        if ($this->is_account($postId)) {
+            wp_delete_post($postId, true);
+        }
     }
 
     private function unTrashPost($postId) {
-        wp_publish_post($postId);
+        if ($this->is_account($postId)) {
+            wp_publish_post($postId);
+        }
     }
 
     function process_bulk_action() {
+        $action = $this->current_action();
+        if (!in_array($action, array('trash', 'delete', 'restore'), true)) {
+            return;
+        }
+        if (!current_user_can('manage_woocommerce')) {
+            wp_die(esc_html__('You are not allowed to do this.', 'paypal-for-woocommerce-multi-account-management'), 403);
+        }
+        if (!empty($_POST['account'])) {
+            // Bulk action: the list table prints this nonce in its top navigation.
+            check_admin_referer('bulk-' . $this->_args['plural']);
+            $account_ids = array_map('absint', (array) wp_unslash($_POST['account']));
+        } elseif (!empty($_GET['ID'])) {
+            // Row link: the nonce is tied to the action and the account.
+            $account_id = absint(wp_unslash($_GET['ID']));
+            check_admin_referer('pfwma_account_' . $action . '_' . $account_id);
+            $account_ids = array($account_id);
+        } else {
+            return;
+        }
         $deleteRedirect = function ($action = 'deleted') {
             do_action('update_angelleye_multi_account');
-            $redirect_url = remove_query_arg(array('action', 'ID'));
+            $redirect_url = remove_query_arg(array('action', 'action2', 'ID', '_wpnonce', '_wp_http_referer'));
             wp_redirect(add_query_arg($action, true, $redirect_url));
             switch ($action) {
                 case 'restored':
@@ -254,35 +297,21 @@ class Paypal_For_Woocommerce_Multi_Account_Management_List_Data extends Paypal_F
             $this->message = __($message, 'paypal-for-woocommerce-multi-account-management');
             exit();
         };
-        if ('trash' === $this->current_action()) {
-            if (!empty($_POST['account'])) {
-                foreach ($_POST['account'] as $key => $postId) {
-                    $this->trashAccount($postId);
-                }
-            } elseif (!empty($_GET['ID'])) {
-                $this->trashAccount($_GET['ID']);
+        foreach ($account_ids as $account_id) {
+            if ('trash' === $action) {
+                $this->trashAccount($account_id);
+            } elseif ('delete' === $action) {
+                $this->deleteAccount($account_id);
+            } else {
+                $this->unTrashPost($account_id);
             }
+        }
+        if ('trash' === $action) {
             $deleteRedirect('trashed');
-        } else if ('delete' === $this->current_action()) {
-            if (!empty($_POST['account'])) {
-                $account = $_POST['account'];
-                foreach ($account as $key => $postId) {
-                    $this->deleteAccount($postId);
-                }
-            } elseif (!empty($_GET['ID'])) {
-                $this->deleteAccount($_GET['ID']);
-            }
-            $deleteRedirect();
-        } else if ('restore' === $this->current_action()) {
-            if (!empty($_POST['account'])) {
-                $account = $_POST['account'];
-                foreach ($account as $key => $postId) {
-                    $this->unTrashPost($postId);
-                }
-            } elseif (!empty($_GET['ID'])) {
-                $this->unTrashPost($_GET['ID']);
-            }
+        } elseif ('restore' === $action) {
             $deleteRedirect('restored');
+        } else {
+            $deleteRedirect();
         }
     }
 
