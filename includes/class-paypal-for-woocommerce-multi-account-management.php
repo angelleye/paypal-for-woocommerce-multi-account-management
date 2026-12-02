@@ -113,6 +113,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management {
         require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-paypal-for-woocommerce-multi-account-management-payment-hooks.php';
         require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-paypal-for-woocommerce-multi-account-management-vendor.php';
         require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-paypal-for-woocommerce-multi-account-management-payment-load-balancer.php';
+        require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-paypal-for-woocommerce-multi-account-management-ppcp-account-issue.php';
 
 
 
@@ -191,6 +192,13 @@ class Paypal_For_Woocommerce_Multi_Account_Management {
         $this->loader->add_filter('angelleye_ppcp_is_account_ready_to_paid', $angelleye_ppcp, 'angelleye_ppcp_is_account_ready_to_paid', 10, 2);
         $this->loader->add_filter('angelleye_ppcp_pfwma_is_api_set', $angelleye_ppcp, 'angelleye_is_multi_account_api_set', 10, 2);
         $this->loader->add_filter('woocommerce_payment_gateway_supports', $angelleye_ppcp, 'own_woocommerce_ppcp_payment_gateway_supports', 99, 3);
+        $ppcp_account_issue = new Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue();
+        $this->loader->add_filter('angelleye_ppcp_request_args', $ppcp_account_issue, 'remember_order_id', 1, 3);
+        $this->loader->add_action('angelleye_ppcp_request_respose_data', $ppcp_account_issue, 'handle_paypal_response', 10, 4);
+        $this->loader->add_action('admin_post_' . Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::ACTION_RECHECK, $ppcp_account_issue, 'handle_recheck');
+        $this->loader->add_action('admin_post_' . Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::ACTION_RESOLVE, $ppcp_account_issue, 'handle_resolve');
+        $this->loader->add_action('admin_post_' . Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Account_Issue::ACTION_DISMISS, $ppcp_account_issue, 'handle_dismiss_notice');
+        $this->loader->add_action('admin_notices', $ppcp_account_issue, 'admin_notices');
         //$paypal = new Paypal_For_Woocommerce_Multi_Account_Management_Admin_PayPal_Standard($this->get_plugin_name(), $this->get_version());
         $this->loader->add_action('angelleye_paypal_for_woocommerce_multi_account_api_paypal_payflow', $paypal_payflow, 'angelleye_paypal_for_woocommerce_multi_account_api_paypal_payflow', 11, 3);
         $this->loader->add_filter('angelleye_paypal_pro_payflow_amex_ca_usd', $paypal_payflow, 'angelleye_paypal_pro_payflow_amex_ca_usd', 10, 2);
