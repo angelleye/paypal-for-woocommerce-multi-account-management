@@ -2505,12 +2505,40 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
         return $bool;
     }
 
-    public function angelleye_get_account_for_ppcp_payment_load_balancer($request = null, $action = null, $order_id = null) {
-        if (!isset($this->is_sandbox)) {
-            return;
+    /**
+     * The PayPal merchant ID of a PPCP load balancer rotation entry: 'default' for
+     * the site owner, otherwise the account's PayPal merchant ID for this mode.
+     *
+     * The rotation list built by angelleye_synce_ppcp_account() does not store a
+     * merchant ID, so it is read from the account. Rotation lists already cached
+     * without one keep working.
+     *
+     * @param int|string $key     Rotation key: 'default' or the account post ID.
+     * @param array      $account Rotation entry.
+     * @return string 'default', a PayPal merchant ID, or '' when the account has none.
+     */
+    private function angelleye_ppcp_load_balancer_merchant_id($key, $account) {
+        if ('default' === $key || (isset($account['multi_account_id']) && 'default' === $account['multi_account_id'])) {
+            return 'default';
         }
-        $found_account = false;
-        $found_merchant_id = '';
+        if (!empty($account['merchant_id'])) {
+            return (string) $account['merchant_id'];
+        }
+        $meta_key = $this->is_sandbox ? 'woocommerce_angelleye_ppcp_sandbox_merchant_id' : 'woocommerce_angelleye_ppcp_merchant_id';
+        return (string) get_post_meta($key, $meta_key, true);
+    }
+
+    /**
+     * The PPCP load balancer account for the current buyer: the one already chosen
+     * in this session, otherwise the next one in the rotation (same order as
+     * before), remembered in the session.
+     *
+     * The PayPal SDK merchant-id and the Create Order payee both come from here, so
+     * the buttons and card fields are loaded for the account the order is created for.
+     *
+     * @return string 'default' (site owner), a PayPal merchant ID, or '' when none can be used.
+     */
+    private function angelleye_ppcp_load_balancer_account() {
         if ($this->is_sandbox == true) {
             $option_key = 'angelleye_multi_ppcp_payment_load_balancer_sandbox';
             $session_key = 'angelleye_sandbox_payment_load_balancer_ppcp_email';
@@ -2520,60 +2548,80 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             $session_key = 'angelleye_payment_load_balancer_ppcp_email';
             $session_key_account = 'angelleye_payment_load_balancer_ppcp_account';
         }
-        $found_merchant_id = WC()->session->get($session_key);
-        if (empty($found_merchant_id)) {
-            $found_merchant_id = '';
-            $ppcp_accounts = get_option($option_key);
-            if (!empty($ppcp_accounts)) {
-                foreach ($ppcp_accounts as $key => $account) {
-                    if (empty($account['is_used'])) {
-                        if ($key != 'default' && false === get_post_status($key)) {
-                            unset($ppcp_accounts[$key]);
-                        } else {
-                            $found_merchant_id = $account['merchant_id'];
-                            WC()->session->set($session_key, $account['merchant_id']);
-                            $account['is_used'] = 'yes';
-                            $ppcp_accounts[$key] = $account;
-                            WC()->session->set($session_key_account, $account);
-                            update_option($option_key, $ppcp_accounts);
-                            $found_account = true;
-                            break;
-                        }
-                    }
-                }
-                if ($found_account == false) {
-                    foreach ($ppcp_accounts as $key => $account) {
-                        $account['is_used'] = '';
-                        $ppcp_accounts[$key] = $account;
-                    }
-                    foreach ($ppcp_accounts as $key => $account) {
-                        if ($key != 'default' && false === get_post_status($key)) {
-                            unset($ppcp_accounts[$key]);
-                        } else {
-                            $found_merchant_id = $account['merchant_id'];
-                            WC()->session->set($session_key, $account['merchant_id']);
-                            $account['is_used'] = 'yes';
-                            $ppcp_accounts[$key] = $account;
-                            WC()->session->set($session_key_account, $account);
-                            update_option($option_key, $ppcp_accounts);
-                            $found_account = true;
-                            break;
-                        }
-                    }
-                }
+        $session = function_exists('WC') ? WC()->session : null;
+        if ($session) {
+            $found_merchant_id = (string) $session->get($session_key);
+            if ('' !== $found_merchant_id) {
+                return $found_merchant_id;
             }
         }
+        $ppcp_accounts = get_option($option_key);
+        if (empty($ppcp_accounts) || !is_array($ppcp_accounts)) {
+            return '';
+        }
+        // First an account not used yet in this round; when every account has been
+        // used, start a new round.
+        foreach (array(false, true) as $new_round) {
+            if ($new_round) {
+                foreach ($ppcp_accounts as $key => $account) {
+                    $ppcp_accounts[$key]['is_used'] = '';
+                }
+            }
+            foreach ($ppcp_accounts as $key => $account) {
+                if (!empty($account['is_used'])) {
+                    continue;
+                }
+                if ($key != 'default' && false === get_post_status($key)) {
+                    unset($ppcp_accounts[$key]);
+                    continue;
+                }
+                $found_merchant_id = $this->angelleye_ppcp_load_balancer_merchant_id($key, $account);
+                if ('' === $found_merchant_id) {
+                    // No PayPal merchant ID (e.g. onboarding not finished): it cannot
+                    // be paid, so do not send it as the payee or the SDK merchant-id.
+                    continue;
+                }
+                $account['is_used'] = 'yes';
+                $account['merchant_id'] = $found_merchant_id;
+                $ppcp_accounts[$key] = $account;
+                update_option($option_key, $ppcp_accounts);
+                if ($session) {
+                    if (!$session->has_session() && method_exists($session, 'set_customer_session_cookie')) {
+                        // Keep the choice for this buyer between the page that loads
+                        // the SDK and the Create Order request.
+                        $session->set_customer_session_cookie(true);
+                    }
+                    $session->set($session_key, $found_merchant_id);
+                    $session->set($session_key_account, $account);
+                }
+                return $found_merchant_id;
+            }
+        }
+        update_option($option_key, $ppcp_accounts);
+        return '';
+    }
+
+    public function angelleye_get_account_for_ppcp_payment_load_balancer($request = null, $action = null, $order_id = null) {
+        if (!isset($this->is_sandbox)) {
+            return;
+        }
+        if ($this->is_sandbox == true) {
+            $session_key_account = 'angelleye_sandbox_payment_load_balancer_ppcp_account';
+        } else {
+            $session_key_account = 'angelleye_payment_load_balancer_ppcp_account';
+        }
+        $found_merchant_id = $this->angelleye_ppcp_load_balancer_account();
 
         if (!empty($request)) {
-            if ($found_merchant_id != 'default') {
+            if ('' !== $found_merchant_id && 'default' !== $found_merchant_id) {
                 if (is_email($found_merchant_id)) {
                     $request['body']['purchase_units'][0]['payee']['email_address'] = $found_merchant_id;
                 } else {
                     $request['body']['purchase_units'][0]['payee']['merchant_id'] = $found_merchant_id;
                 }
                 if (!empty($order_id)) {
-                    $order = wc_get_order();
-                    $angelleye_payment_load_balancer_account = WC()->session->get($session_key_account);
+                    $order = wc_get_order($order_id);
+                    $angelleye_payment_load_balancer_account = WC()->session ? WC()->session->get($session_key_account) : '';
                     if ($order) {
                         $order->update_meta_data('_angelleye_payment_load_balancer_account', $angelleye_payment_load_balancer_account);
                         $order->save_meta_data();
@@ -3188,60 +3236,14 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
     }
 
     public function angelleye_get_merchant_ids_from_load_balancer() {
-        $found_account = false;
-        $found_merchant_id = '';
-        $merchant_ids = array();
-        if ($this->is_sandbox) {
-            $option_key = 'angelleye_multi_ppcp_payment_load_balancer_sandbox';
-            $session_key = 'angelleye_sandbox_payment_load_balancer_ppcp_email';
-            $session_key_account = 'angelleye_sandbox_payment_load_balancer_ppcp_account';
-        } else {
-            $option_key = 'angelleye_multi_ppcp_payment_load_balancer';
-            $session_key = 'angelleye_payment_load_balancer_ppcp_email';
-            $session_key_account = 'angelleye_payment_load_balancer_ppcp_account';
-        }
-        $found_merchant_id = '';
-        $ppcp_accounts = get_option($option_key);
-        if (!empty($ppcp_accounts)) {
-            foreach ($ppcp_accounts as $key => $account) {
-                if (empty($account['is_used'])) {
-                    if ($key != 'default' && false === get_post_status($key)) {
-                        unset($ppcp_accounts[$key]);
-                    } else {
-                        $found_merchant_id = $account['multi_account_id'];
-                        $account['is_used'] = 'yes';
-                        $ppcp_accounts[$key] = $account;
-                        update_option($option_key, $ppcp_accounts);
-                        $found_account = true;
-                        break;
-                    }
-                }
-            }
-            if ($found_account == false) {
-                foreach ($ppcp_accounts as $key => $account) {
-                    $account['is_used'] = '';
-                    $ppcp_accounts[$key] = $account;
-                }
-                foreach ($ppcp_accounts as $key => $account) {
-                    if ($key != 'default' && false === get_post_status($key)) {
-                        unset($ppcp_accounts[$key]);
-                    } else {
-                        $found_merchant_id = $account['multi_account_id'];
-                        $account['is_used'] = 'yes';
-                        $ppcp_accounts[$key] = $account;
-                        update_option($option_key, $ppcp_accounts);
-                        $found_account = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if ($found_merchant_id != 'default') {
-            $merchant_ids[$found_merchant_id] = $found_merchant_id;
-        } else {
+        // Same account as the Create Order payee (see angelleye_ppcp_load_balancer_account()).
+        // This used to rotate separately and returned the account post ID, which the
+        // PayPal SDK rejects as merchant-id.
+        $found_merchant_id = $this->angelleye_ppcp_load_balancer_account();
+        if ('' === $found_merchant_id || 'default' === $found_merchant_id) {
             return $this->merchant_id;
         }
-        return $merchant_ids;
+        return array($found_merchant_id => $found_merchant_id);
     }
 
     public function angelleye_get_product_ids() {
