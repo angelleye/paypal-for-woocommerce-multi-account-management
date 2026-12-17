@@ -801,18 +801,23 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                 $this->taxamt = round($order->get_shipping_tax(), $this->decimals);
                 $total_tax = $order->get_total_tax();
                 if (isset($total_tax) && $total_tax > 0) {
+                    $this->angelleye_ppcp_set_item_tax($order_id);
                     $this->tax_array = $this->angelleye_get_extra_fee_array($this->taxamt, $this->angelleye_needs_shipping, 'tax');
                 }
             } else {
                 $this->taxamt = round(WC()->cart->get_shipping_tax() + WC()->cart->get_fee_tax(), $this->decimals);
                 $total_tax = WC()->cart->get_total_tax();
                 if (isset($total_tax) && $total_tax > 0) {
+                    $this->angelleye_ppcp_set_item_tax($order_id);
                     $this->tax_array = $this->angelleye_get_extra_fee_array($this->taxamt, $this->angelleye_needs_shipping, 'tax');
                 }
             }
         } else {
             $this->taxamt = 0;
         }
+        // Shipping and fee tax is split over the items that need shipping. Without any,
+        // it goes to the site owner, who receives the fees as well.
+        $default_extra_tax = $this->angelleye_needs_shipping > 0 ? 0 : $this->taxamt;
         if (is_object($order)) {
             $this->shippingamt = round($order->get_shipping_total(), $this->decimals);
         } else {
@@ -968,7 +973,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                             $item_total = $item_total - $this->discount_array[$product_id];
                         }
                         $shippingamt = isset($this->shipping_array[$product_id]) ? $this->shipping_array[$product_id] : '0.00';
-                        $taxamt = isset($this->tax_array[$product_id]) ? $this->tax_array[$product_id] : '0.00';
+                        $taxamt = $this->angelleye_ppcp_take_item_tax($product_id);
                         $final_total = AngellEYE_Gateway_Paypal::number_format($item_total + $shippingamt + $taxamt, $order);
                         // When "100% shipping to site owner" is enabled, move the full
                         // per-item shipping from the seller account to the default/owner
@@ -1191,7 +1196,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                             $item_total = $item_total - $this->discount_array[$product_id];
                         }
                         $shippingamt = isset($this->shipping_array[$product_id]) ? $this->shipping_array[$product_id] : '0.00';
-                        $taxamt = isset($this->tax_array[$product_id]) ? $this->tax_array[$product_id] : '0.00';
+                        $taxamt = $this->angelleye_ppcp_take_item_tax($product_id);
                         if ($this->always_trigger_commission_total_percentage > 0) {
                             $product_commission = AngellEYE_Gateway_Paypal::number_format($item_total / 100 * $this->always_trigger_commission_total_percentage, 2);
                             $item_total = AngellEYE_Gateway_Paypal::number_format($item_total - $product_commission);
@@ -1269,7 +1274,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                             $item_total = $item_total - $this->discount_array[$product_id];
                         }
                         $shippingamt = isset($this->shipping_array[$product_id]) ? $this->shipping_array[$product_id] : '0.00';
-                        $taxamt = isset($this->tax_array[$product_id]) ? $this->tax_array[$product_id] : '0.00';
+                        $taxamt = $this->angelleye_ppcp_take_item_tax($product_id);
                         $final_total = AngellEYE_Gateway_Paypal::number_format($item_total + $shippingamt + $taxamt);
                         // See the order-based path above: move 100% of the per-item
                         // shipping to the default/owner account when the option is on.
@@ -1477,7 +1482,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                             $item_total = $item_total - $this->discount_array[$product_id];
                         }
                         $shippingamt = isset($this->shipping_array[$product_id]) ? $this->shipping_array[$product_id] : '0.00';
-                        $taxamt = isset($this->tax_array[$product_id]) ? $this->tax_array[$product_id] : '0.00';
+                        $taxamt = $this->angelleye_ppcp_take_item_tax($product_id);
                         if ($this->always_trigger_commission_total_percentage > 0) {
                             $product_commission = AngellEYE_Gateway_Paypal::number_format($item_total / 100 * $this->always_trigger_commission_total_percentage, 2);
                             $item_total = AngellEYE_Gateway_Paypal::number_format($item_total - $product_commission);
@@ -1539,6 +1544,10 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                 $default_item_total += $fee_values->amount;
                 $default_final_total += $fee_values->amount;
             }
+        }
+        if ($default_extra_tax > 0) {
+            $default_taxamt += $default_extra_tax;
+            $default_final_total += $default_extra_tax;
         }
         if ($default_final_total > 0) {
             if (empty($default_pal_id)) {
@@ -2032,11 +2041,61 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
         return $item;
     }
 
+    /**
+     * Set the tax of each product to the total of its lines. The accounts are stored per
+     * product, so two variations of one product share an entry.
+     */
+    private function angelleye_ppcp_set_item_tax($order_id) {
+        $item_tax = array();
+        $order = !empty($order_id) ? wc_get_order($order_id) : false;
+        if ($order) {
+            foreach ($order->get_items() as $item_id => $item) {
+                $product = $item->get_product();
+                if (is_object($product)) {
+                    $product_id = $product->is_type('variation') ? $product->get_parent_id() : $product->get_id();
+                } else {
+                    $product_id = apply_filters('angelleye_multi_account_get_product_id', '', $item_id);
+                }
+                if (!empty($product_id)) {
+                    $item_tax[$product_id] = (isset($item_tax[$product_id]) ? $item_tax[$product_id] : 0) + (float) $item->get_total_tax();
+                }
+            }
+        } elseif (isset(WC()->cart)) {
+            foreach (WC()->cart->get_cart() as $cart_item_key => $cart_item) {
+                $product_id = apply_filters('woocommerce_cart_item_product_id', $cart_item['product_id'], $cart_item, $cart_item_key);
+                $item_tax[$product_id] = (isset($item_tax[$product_id]) ? $item_tax[$product_id] : 0) + (float) $cart_item['line_tax'];
+            }
+        }
+        foreach ($item_tax as $product_id => $tax) {
+            if (!empty($this->map_item_with_account[$product_id]['is_taxable'])) {
+                $this->map_item_with_account[$product_id]['tax'] = $tax;
+            }
+        }
+    }
+
+    /**
+     * The tax of a product, given to its first line only so that it is counted once.
+     */
+    private function angelleye_ppcp_take_item_tax($product_id) {
+        $tax = isset($this->tax_array[$product_id]) ? $this->tax_array[$product_id] : '0.00';
+        unset($this->tax_array[$product_id]);
+        return $tax;
+    }
+
     public function angelleye_get_extra_fee_array($amount, $divided, $type) {
         $total = 0;
         $partition_array = array();
 
         // Ensure $divided is valid to prevent division by zero - https://angelleye.atlassian.net/browse/PFW-1918
+        if ($divided <= 0 && 'tax' === $type) {
+            // Nothing needs shipping, so there is no $amount to split here. Each item still has its own tax.
+            foreach ($this->map_item_with_account as $product_id => $item_with_account) {
+                if (!empty($item_with_account['is_taxable'])) {
+                    $partition_array[$product_id] = round((float) $item_with_account['tax'], $this->decimals);
+                }
+            }
+            return $partition_array;
+        }
         if ($divided <= 0) {
             // Log an error, throw an exception, or handle the situation gracefully
             error_log("Error in angelleye_get_extra_fee_array: Invalid value ($divided) for \$divided.");
