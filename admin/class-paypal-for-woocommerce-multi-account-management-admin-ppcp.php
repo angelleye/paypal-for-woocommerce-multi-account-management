@@ -1759,6 +1759,9 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                     $request['body']['purchase_units'] = array($old_purchase_units);
                 }
             }
+            // The redirect checkout captures without an update_order call, so the
+            // accounts have to be saved here for the capture and refund to find them.
+            $this->angelleye_ppcp_save_parallel_data_map($order_id);
         } elseif ($action === 'update_order') {
             $patch_request = array();
             $order = wc_get_order($order_id);
@@ -1861,13 +1864,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                     );
                 }
             }
-            if (!empty($order_id) && !empty($this->map_item_with_account) && $this->angelleye_is_multi_account_used($this->map_item_with_account)) {
-                $order = wc_get_order($order_id);
-                if ($order) {
-                    $order->update_meta_data('_angelleye_multi_account_ppcp_parallel_data_map', $this->map_item_with_account);
-                    $order->save_meta_data();
-                }
-            }
+            $this->angelleye_ppcp_save_parallel_data_map($order_id);
             // $patch_request is only built when a split was computed, so without
             // this the same no-payee case above returns an empty array and the
             // caller PATCHes the PayPal order with an empty body. Hand back the
@@ -1878,6 +1875,21 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             return $patch_request;
         }
         return $request;
+    }
+
+    /**
+     * Save which account each item of the order is paid to. The capture adds its
+     * transaction IDs to this map, and refunds are sent from it.
+     */
+    private function angelleye_ppcp_save_parallel_data_map($order_id) {
+        if (empty($order_id) || !$this->angelleye_is_multi_account_used($this->map_item_with_account)) {
+            return;
+        }
+        $order = wc_get_order($order_id);
+        if ($order) {
+            $order->update_meta_data('_angelleye_multi_account_ppcp_parallel_data_map', $this->map_item_with_account);
+            $order->save_meta_data();
+        }
     }
 
     public function angelleye_is_multi_account_used($map_item_with_account) {
@@ -2087,43 +2099,83 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
 
     public function own_angelleye_ppcp_order_data($paypal_response, $order_id) {
         $order = wc_get_order($order_id);
-        $ec_parallel_data_map = $order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true);
-        if (empty($ec_parallel_data_map)) {
+        if (!$order || empty($paypal_response['purchase_units']) || !is_array($paypal_response['purchase_units'])) {
             return false;
         }
-        $unique_transaction_data = array();
-        foreach ($paypal_response['purchase_units'] as $key => $payments) {
-            if (!empty($paypal_response['purchase_units'][$key]['reference_id'])) {
-                if ($this->angelleye_ppcp_is_payer_email_exist($paypal_response['purchase_units'][$key]['reference_id'], $ec_parallel_data_map)) {
-                    foreach ($ec_parallel_data_map as $multi_key => $parallel_data_map) {
-                        if (!empty($parallel_data_map['merchant_id']) && $parallel_data_map['merchant_id'] === $paypal_response['purchase_units'][$key]['reference_id']) {
-                            $ec_parallel_data_map[$parallel_data_map['product_id']]['transaction_id'] = $paypal_response['purchase_units'][$key]['payments']['captures'][0]['id'];
-                            $unique_transaction_data[] = $paypal_response['purchase_units'][$key]['payments']['captures'][0]['id'];
-                            wc_update_order_item_meta($parallel_data_map['order_item_id'], '_transaction_id', $paypal_response['purchase_units'][$key]['payments']['captures'][0]['id']);
+        $this->angelleye_ppcp_save_load_balancer_account($paypal_response, $order);
+        $ec_parallel_data_map = $order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true);
+        if (empty($ec_parallel_data_map) || !is_array($ec_parallel_data_map)) {
+            return false;
+        }
+        foreach ($paypal_response['purchase_units'] as $purchase_unit) {
+            if (empty($purchase_unit['reference_id']) || empty($purchase_unit['payments']['captures'][0]['id'])) {
+                continue;
+            }
+            $capture = $purchase_unit['payments']['captures'][0];
+            $capture_data = array('transaction_id' => $capture['id']);
+            if (isset($capture['amount']['value'])) {
+                $capture_data['capture_amount'] = $capture['amount']['value'];
+            }
+            $is_found = false;
+            foreach ($ec_parallel_data_map as $key => $account) {
+                if ('always' === $key) {
+                    // Commission accounts, and the site owner's part that remains after them.
+                    foreach ($account as $account_key => $commission_account) {
+                        if (!empty($commission_account['merchant_id']) && $commission_account['merchant_id'] === $purchase_unit['reference_id']) {
+                            $ec_parallel_data_map[$key][$account_key] = array_merge($commission_account, $capture_data);
+                            $is_found = true;
                         }
                     }
-                } else {
-                    $ec_parallel_data_map['primary']['transaction_id'] = $paypal_response['purchase_units'][$key]['payments']['captures'][0]['id'];
-                    $ec_parallel_data_map['primary']['multi_account_id'] = 'default';
+                } elseif (!empty($account['merchant_id']) && $account['merchant_id'] === $purchase_unit['reference_id']) {
+                    $ec_parallel_data_map[$key] = array_merge($account, $capture_data);
+                    if (!empty($account['order_item_id'])) {
+                        wc_update_order_item_meta($account['order_item_id'], '_transaction_id', $capture['id']);
+                    }
+                    $is_found = true;
+                }
+            }
+            if (!$is_found) {
+                $ec_parallel_data_map['primary'] = array_merge(array('multi_account_id' => 'default'), $capture_data);
+                if (!empty($purchase_unit['payee']['merchant_id'])) {
+                    $ec_parallel_data_map['primary']['merchant_id'] = $purchase_unit['payee']['merchant_id'];
                 }
             }
         }
-        if (!empty($ec_parallel_data_map)) {
-            $order = wc_get_order($order_id);
-            if ($order) {
-                $order->update_meta_data('_angelleye_multi_account_ppcp_parallel_data_map', $ec_parallel_data_map);
-                $order->save_meta_data();
-            }
-        }
+        $order->update_meta_data('_angelleye_multi_account_ppcp_parallel_data_map', $ec_parallel_data_map);
+        $order->save_meta_data();
     }
 
-    public function angelleye_ppcp_is_payer_email_exist($paypal_email, $ec_parallel_data_map) {
-        foreach ($ec_parallel_data_map as $key => $parallel_data_map) {
-            if (!empty($parallel_data_map['merchant_id']) && $parallel_data_map['merchant_id'] === $paypal_email) {
-                return true;
+    /**
+     * Save the account the load balancer sent this payment to, as PayPal reports it.
+     * Refunds are sent for this account.
+     */
+    private function angelleye_ppcp_save_load_balancer_account($paypal_response, $order) {
+        $meta_key = '_angelleye_payment_load_balancer_account';
+        $purchase_unit = reset($paypal_response['purchase_units']);
+        $merchant_id = isset($purchase_unit['payee']['merchant_id']) ? $purchase_unit['payee']['merchant_id'] : '';
+        $account = array();
+        if ('' !== get_option('angelleye_payment_load_balancer', '') && '' !== $merchant_id && $merchant_id !== $this->merchant_id) {
+            $session_key = $this->is_sandbox ? 'angelleye_sandbox_payment_load_balancer_ppcp_account' : 'angelleye_payment_load_balancer_ppcp_account';
+            $session_account = WC()->session ? WC()->session->get($session_key) : array();
+            if (is_array($session_account) && isset($session_account['merchant_id']) && $session_account['merchant_id'] === $merchant_id) {
+                $account = $session_account;
+            }
+            if (empty($account['multi_account_id'])) {
+                $account['multi_account_id'] = $merchant_id;
+            }
+            $account['merchant_id'] = $merchant_id;
+            if (!empty($purchase_unit['payments']['captures'][0]['id'])) {
+                $account['transaction_id'] = $purchase_unit['payments']['captures'][0]['id'];
             }
         }
-        return false;
+        if (!empty($account)) {
+            $order->update_meta_data($meta_key, $account);
+            $order->save_meta_data();
+        } elseif ($order->get_meta($meta_key, true)) {
+            // Left by an earlier attempt that used another account.
+            $order->delete_meta_data($meta_key);
+            $order->save_meta_data();
+        }
     }
 
     public function angelleye_get_map_item_data($request_param_part_data, $ec_parallel_data_map) {
@@ -2162,71 +2214,117 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
 
     public function own_angelleye_is_ppcp_parallel_payment_not_used($bool, $order_id) {
         $order = wc_get_order($order_id);
-        if ($order) {
-            $angelleye_multi_account_ppcp_parallel_data_map = $order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true);
-            if (!empty($angelleye_multi_account_ppcp_parallel_data_map)) {
-                return false;
-            }
-            return $bool;
+        if ($order && $this->angelleye_ppcp_has_captured_account($order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true))) {
+            return false;
         }
         return $bool;
     }
 
-    public function own_angelleye_is_ppcp_parallel_payment_handle($bool, $order_id, $gateway, $amount = null, $reason = '') {
-        try {
-            $order = wc_get_order($order_id);
-            $processed_transaction_id = array();
-            $angelleye_multi_account_ppcp_parallel_data_map = $order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true);
-            if (!empty($angelleye_multi_account_ppcp_parallel_data_map)) {
-                $this->final_refund_amt = 0;
-                $remaining_refund = $this->angelleye_ppcp_get_requested_refund_amount($order, $amount);
-                $refundable_amount = $this->angelleye_ppcp_get_refundable_amount_by_transaction($order, $angelleye_multi_account_ppcp_parallel_data_map);
-                foreach ($angelleye_multi_account_ppcp_parallel_data_map as $key => $value) {
-                    if ($key === 'always') {
-                        foreach ($value as $inner_key => $inner_value) {
-                            $refund_amount = $this->angelleye_ppcp_allocate_refund_amount($inner_value, $remaining_refund, $refundable_amount);
-                            if ($refund_amount === false) {
-                                continue;
-                            }
-                            $this->paypal_response = $this->angelleye_ppcp_load_paypal($inner_value, $gateway, $order_id, $refund_amount, $reason);
-                            $processed_transaction_id[] = $inner_value['transaction_id'];
-                            if (!empty($this->paypal_response['id'])) {
-                                $angelleye_multi_account_ppcp_parallel_data_map[$key][$inner_key]['id'] = $this->paypal_response['id'];
-                                $angelleye_multi_account_ppcp_parallel_data_map[$key][$inner_key]['gross_amount'] = $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
-                                $this->final_refund_amt += (float) $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
-                                if ($remaining_refund !== null) {
-                                    $remaining_refund -= (float) $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
-                                }
-                            }
-                        }
-                    } elseif (isset($value['transaction_id']) && !in_array($value['transaction_id'], $processed_transaction_id)) {
-                        $refund_amount = $this->angelleye_ppcp_allocate_refund_amount($value, $remaining_refund, $refundable_amount);
-                        if ($refund_amount === false) {
-                            continue;
-                        }
-                        $this->paypal_response = $this->angelleye_ppcp_load_paypal($value, $gateway, $order_id, $refund_amount, $reason);
-                        $processed_transaction_id[] = $value['transaction_id'];
-                        if (!empty($this->paypal_response['id'])) {
-                            $angelleye_multi_account_ppcp_parallel_data_map[$key]['id'] = $this->paypal_response['id'];
-                            $angelleye_multi_account_ppcp_parallel_data_map[$key]['gross_amount'] = $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
-                            $this->final_refund_amt += (float) $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
-                            if ($remaining_refund !== null) {
-                                $remaining_refund -= (float) $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
-                            }
-                        } else {
-                            $angelleye_multi_account_ppcp_parallel_data_map[$key]['delete_refund_item'] = 'yes';
-                        }
-                    }
-                }
-                $order->update_meta_data('_angelleye_multi_account_ppcp_parallel_data_map', $angelleye_multi_account_ppcp_parallel_data_map);
-                $order->update_meta_data('_multi_account_refund_amount', $this->final_refund_amt);
-                $order->save_meta_data();
+    /**
+     * Whether the map has a captured payment. A map without one was saved for a
+     * payment that was started but not completed, so it can't be used for a refund.
+     */
+    private function angelleye_ppcp_has_captured_account($parallel_data_map) {
+        foreach ($this->angelleye_ppcp_get_map_accounts($parallel_data_map) as $account) {
+            if (!empty($account['transaction_id'])) {
                 return true;
             }
-            return false;
-        } catch (Exception $ex) {
-            
         }
+        return false;
+    }
+
+    /**
+     * The accounts of the map as one list, commission accounts first (the order
+     * refunds are sent in). Each value refers to the map, so changes are kept.
+     */
+    private function angelleye_ppcp_get_map_accounts(&$parallel_data_map) {
+        $commission_accounts = array();
+        $accounts = array();
+        if (is_array($parallel_data_map)) {
+            foreach ($parallel_data_map as $key => $value) {
+                if (!is_array($value)) {
+                    continue;
+                }
+                if ('always' === $key) {
+                    foreach ($value as $account_key => $account) {
+                        if (is_array($account)) {
+                            $commission_accounts[] = &$parallel_data_map[$key][$account_key];
+                        }
+                    }
+                } else {
+                    $accounts[] = &$parallel_data_map[$key];
+                }
+            }
+        }
+        return array_merge($commission_accounts, $accounts);
+    }
+
+    /**
+     * Refund every capture of a multi-account order for the account that received it.
+     *
+     * @return bool|WP_Error True when PayPal refunded the order. WooCommerce removes the
+     *                       refund from the order when this returns an error.
+     */
+    public function own_angelleye_is_ppcp_parallel_payment_handle($bool, $order_id, $gateway, $amount = null, $reason = '') {
+        $order = wc_get_order($order_id);
+        $parallel_data_map = $order ? $order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true) : array();
+        if (!$this->angelleye_ppcp_has_captured_account($parallel_data_map)) {
+            return $bool;
+        }
+        $this->final_refund_amt = 0;
+        $error_message = '';
+        $is_refunded = false;
+        $processed_transaction_id = array();
+        $remaining_refund = $this->angelleye_ppcp_get_requested_refund_amount($order, $amount);
+        if ($remaining_refund !== null && !$this->angelleye_ppcp_is_partial_refund_supported()) {
+            return $this->angelleye_ppcp_partial_refund_error();
+        }
+        $refundable_amount = $this->angelleye_ppcp_get_refundable_amount_by_transaction($order, $parallel_data_map);
+        $accounts = $this->angelleye_ppcp_get_map_accounts($parallel_data_map);
+        foreach ($accounts as $key => $account) {
+            if (empty($account['transaction_id']) || in_array($account['transaction_id'], $processed_transaction_id, true)) {
+                continue;
+            }
+            $processed_transaction_id[] = $account['transaction_id'];
+            $refund_amount = $this->angelleye_ppcp_allocate_refund_amount($account, $remaining_refund, $refundable_amount);
+            if ($refund_amount === false) {
+                continue;
+            }
+            $response = $this->angelleye_ppcp_load_paypal($account, $gateway, $order_id, $refund_amount, $reason);
+            if (is_array($response) && !empty($response['id'])) {
+                $is_refunded = true;
+                $refunded = isset($response['seller_payable_breakdown']['gross_amount']['value']) ? (float) $response['seller_payable_breakdown']['gross_amount']['value'] : (float) $refund_amount;
+                $accounts[$key]['id'] = $response['id'];
+                // The total refunded from this capture, over all its refunds.
+                $accounts[$key]['gross_amount'] = round((isset($account['gross_amount']) ? (float) $account['gross_amount'] : 0) + $refunded, $this->decimals);
+                $this->final_refund_amt += $refunded;
+                if ($remaining_refund !== null) {
+                    $remaining_refund = round($remaining_refund - $refunded, $this->decimals);
+                }
+            } elseif (true === $response) {
+                // The payment was only authorized and has been voided.
+                $is_refunded = true;
+            } else {
+                // Stop here, so that a refusal leaves as little as possible half refunded.
+                $error_message = is_wp_error($response) ? $response->get_error_message() : __('PayPal did not accept the refund.', 'paypal-for-woocommerce-multi-account-management');
+                break;
+            }
+        }
+        unset($accounts);
+        if (!$is_refunded) {
+            return new WP_Error('error', '' !== $error_message ? $error_message : __('There is no PayPal payment left to refund on this order.', 'paypal-for-woocommerce-multi-account-management'));
+        }
+        if ('' !== $error_message || ($remaining_refund !== null && $remaining_refund > 0)) {
+            // Some money was returned, so the refund has to stay on the order.
+            $order->add_order_note(sprintf(__('Only part of this refund was completed: PayPal refunded %1$s. Check the payment of each PayPal account before refunding the rest. %2$s', 'paypal-for-woocommerce-multi-account-management'), wc_price($this->final_refund_amt, array('currency' => $order->get_currency())), $error_message));
+        }
+        if ($remaining_refund !== null && $remaining_refund < 0) {
+            $order->add_order_note(sprintf(__('PayPal refunded %1$s more than was requested. Please check the payment in the PayPal account.', 'paypal-for-woocommerce-multi-account-management'), wc_price(abs($remaining_refund), array('currency' => $order->get_currency()))));
+        }
+        $order->update_meta_data('_angelleye_multi_account_ppcp_parallel_data_map', $parallel_data_map);
+        $order->update_meta_data('_multi_account_refund_amount', $this->final_refund_amt);
+        $order->save_meta_data();
+        return true;
     }
 
     /**
@@ -2293,6 +2391,27 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
     public function angelleye_ppcp_get_refundable_amount_by_transaction($order, $angelleye_multi_account_ppcp_parallel_data_map) {
         $refundable_amount = array();
         if (!is_a($order, 'WC_Order')) {
+            return $refundable_amount;
+        }
+        // Use the amounts PayPal captured when every capture of the order has one.
+        $refunded_amount = array();
+        foreach ($this->angelleye_ppcp_get_map_accounts($angelleye_multi_account_ppcp_parallel_data_map) as $account) {
+            if (empty($account['transaction_id'])) {
+                continue;
+            }
+            if (!isset($account['capture_amount'])) {
+                $refundable_amount = array();
+                break;
+            }
+            $refundable_amount[$account['transaction_id']] = (float) $account['capture_amount'];
+            if (!empty($account['gross_amount'])) {
+                $refunded_amount[$account['transaction_id']] = (isset($refunded_amount[$account['transaction_id']]) ? $refunded_amount[$account['transaction_id']] : 0) + (float) $account['gross_amount'];
+            }
+        }
+        if (!empty($refundable_amount)) {
+            foreach ($refunded_amount as $transaction_id => $refunded) {
+                $refundable_amount[$transaction_id] = round($refundable_amount[$transaction_id] - $refunded, $this->decimals);
+            }
             return $refundable_amount;
         }
         foreach ($order->get_items(array('line_item', 'tax', 'shipping', 'fee', 'coupon')) as $item) {
@@ -2383,13 +2502,18 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
      * when this capture should be skipped because the refund is already satisfied.
      */
     public function angelleye_ppcp_allocate_refund_amount($value, $remaining_refund, $refundable_amount) {
+        $transaction_id = is_array($value) && isset($value['transaction_id']) ? $value['transaction_id'] : '';
+        $is_known = is_array($value) && isset($value['capture_amount']) && isset($refundable_amount[$transaction_id]);
+        if ($is_known && $refundable_amount[$transaction_id] <= 0) {
+            // This capture is already refunded in full.
+            return false;
+        }
         if ($remaining_refund === null) {
             return null;
         }
         if ($remaining_refund <= 0) {
             return false;
         }
-        $transaction_id = is_array($value) && isset($value['transaction_id']) ? $value['transaction_id'] : '';
         if (!empty($transaction_id) && isset($refundable_amount[$transaction_id]) && $refundable_amount[$transaction_id] > 0) {
             return min($remaining_refund, $refundable_amount[$transaction_id]);
         }
@@ -2412,10 +2536,22 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
         }
     }
 
+    /**
+     * PayPal for WooCommerce before 4.6.21 loses the amount of these refunds on the way
+     * to PayPal, which then refunds the whole payment. Only full refunds are safe there.
+     */
+    private function angelleye_ppcp_is_partial_refund_supported() {
+        return defined('VERSION_PFW') && version_compare(VERSION_PFW, '4.6.21', '>=');
+    }
+
+    private function angelleye_ppcp_partial_refund_error() {
+        return new WP_Error('error', __('Partial refunds of multi-account orders need PayPal for WooCommerce 4.6.21 or newer. Nothing was refunded. Please update it, refund the order in full, or refund from the PayPal account that received the payment.', 'paypal-for-woocommerce-multi-account-management'));
+    }
+
     public function own_woocommerce_order_item_add_action_buttons($order) {
         $order_id = version_compare(WC_VERSION, '3.0', '<') ? $order->id : $order->get_id();
         $angelleye_multi_account_ppcp_parallel_data_map = $order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true);
-        if (!empty($angelleye_multi_account_ppcp_parallel_data_map)) {
+        if (!empty($angelleye_multi_account_ppcp_parallel_data_map) && !$this->angelleye_ppcp_is_partial_refund_supported()) {
             $refund_notice = angelleye_pfwma_get_multi_account_refund_notice();
             echo sprintf('<br><span class="description"><span class="woocommerce-help-tip" data-tip="%s"></span>%s</span>', $refund_notice, $refund_notice);
         }
@@ -2443,7 +2579,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             $order = wc_get_order($order_id);
             $payment_method = version_compare(WC_VERSION, '3.0', '<') ? $order->payment_method : $order->get_payment_method();
             $angelleye_multi_account_ppcp_parallel_data_map = $order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true);
-            if (!empty($angelleye_multi_account_ppcp_parallel_data_map) && $payment_method == 'angelleye_ppcp') {
+            if (!empty($angelleye_multi_account_ppcp_parallel_data_map) && $payment_method == 'angelleye_ppcp' && !$this->angelleye_ppcp_is_partial_refund_supported()) {
                 $refund->set_amount($order->get_total());
                 $args['amount'] = $order->get_total();
                 unset($args['line_items']);
@@ -2619,11 +2755,6 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
         if (!isset($this->is_sandbox)) {
             return;
         }
-        if ($this->is_sandbox == true) {
-            $session_key_account = 'angelleye_sandbox_payment_load_balancer_ppcp_account';
-        } else {
-            $session_key_account = 'angelleye_payment_load_balancer_ppcp_account';
-        }
         $found_merchant_id = $this->angelleye_ppcp_load_balancer_account();
 
         if (!empty($request)) {
@@ -2633,14 +2764,6 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                 } else {
                     $request['body']['purchase_units'][0]['payee']['merchant_id'] = $found_merchant_id;
                 }
-                if (!empty($order_id)) {
-                    $order = wc_get_order($order_id);
-                    $angelleye_payment_load_balancer_account = WC()->session ? WC()->session->get($session_key_account) : '';
-                    if ($order) {
-                        $order->update_meta_data('_angelleye_payment_load_balancer_account', $angelleye_payment_load_balancer_account);
-                        $order->save_meta_data();
-                    }
-                }
             }
         }
         return $request;
@@ -2648,34 +2771,49 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
 
     public function own_angelleye_is_payment_load_balancer_not_used($bool, $order_id) {
         $order = wc_get_order($order_id);
-        $angelleye_payment_load_balancer_account = $order->get_meta('_angelleye_payment_load_balancer_account', true);
-        if (!empty($angelleye_payment_load_balancer_account)) {
+        if ($order && $this->angelleye_ppcp_get_order_load_balancer_account($order)) {
             return false;
         }
         return $bool;
     }
 
-    public function own_angelleye_is_ppcp_payment_load_balancer_handle($bool, $order_id, $gateway, $amount = null, $reason = '') {
-        try {
-            $order = wc_get_order($order_id);
-            $processed_transaction_id = array();
-            $refund_error_message_pre = __('We can not refund this order as the PayPal API keys are missing! Please go to multi-account setup and add API key to process the refund', 'paypal-for-woocommerce-multi-account-management');
-            $angelleye_payment_load_balancer_account = $order->get_meta('_angelleye_payment_load_balancer_account', true);
-            if (!empty($angelleye_payment_load_balancer_account)) {
-                if (!empty($angelleye_payment_load_balancer_account['is_api_set']) && apply_filters('angelleye_ppcp_pfwma_is_api_set', $angelleye_payment_load_balancer_account['is_api_set'], $angelleye_payment_load_balancer_account) === true) {
-                    $_transaction_id = $order->get_transaction_id();
-                    $angelleye_payment_load_balancer_account['transaction_id'] = $_transaction_id;
-                    $refund_amount = $this->angelleye_ppcp_get_requested_refund_amount($order, $amount);
-                    $this->angelleye_ppcp_load_paypal($angelleye_payment_load_balancer_account, $gateway, $order_id, $refund_amount, $reason);
-                    return true;
-                } else {
-                    return new WP_Error('invalid_refund', $refund_error_message_pre);
-                }
-            }
-            return $bool;
-        } catch (Exception $ex) {
-            
+    /**
+     * The account the load balancer sent this order to. Empty when the site owner was
+     * paid (saved as 'default' by older versions): PayPal for WooCommerce refunds those.
+     */
+    private function angelleye_ppcp_get_order_load_balancer_account($order) {
+        $account = $order->get_meta('_angelleye_payment_load_balancer_account', true);
+        if (!is_array($account) || empty($account['merchant_id']) || in_array($account['merchant_id'], array('default', $this->merchant_id), true)) {
+            return array();
         }
+        if (empty($account['multi_account_id'])) {
+            $account['multi_account_id'] = $account['merchant_id'];
+        }
+        return $account;
+    }
+
+    public function own_angelleye_is_ppcp_payment_load_balancer_handle($bool, $order_id, $gateway, $amount = null, $reason = '') {
+        $order = wc_get_order($order_id);
+        $account = $order ? $this->angelleye_ppcp_get_order_load_balancer_account($order) : array();
+        if (empty($account)) {
+            return $bool;
+        }
+        if ($this->angelleye_ppcp_has_captured_account($order->get_meta('_angelleye_multi_account_ppcp_parallel_data_map', true))) {
+            // Already refunded by own_angelleye_is_ppcp_parallel_payment_handle().
+            return $bool;
+        }
+        if (empty($account['transaction_id'])) {
+            $account['transaction_id'] = $order->get_transaction_id();
+        }
+        $refund_amount = $this->angelleye_ppcp_get_requested_refund_amount($order, $amount);
+        if ($refund_amount !== null && !$this->angelleye_ppcp_is_partial_refund_supported()) {
+            return $this->angelleye_ppcp_partial_refund_error();
+        }
+        $response = $this->angelleye_ppcp_load_paypal($account, $gateway, $order_id, $refund_amount, $reason);
+        if (true === $response || (is_array($response) && !empty($response['id']))) {
+            return true;
+        }
+        return is_wp_error($response) ? $response : new WP_Error('error', __('PayPal did not accept the refund.', 'paypal-for-woocommerce-multi-account-management'));
     }
 
     public function evaluate_cost($sum, $args = array()) {
@@ -2923,6 +3061,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
         }
         $order_item_array = $refund->get_item_qtys();
         $this->final_refund_amt = 0;
+        $refund_error_message = '';
         $remaining_refund = $this->angelleye_ppcp_get_dokan_refund_amount($refund, $vendor_refund);
         $refund_reason = $this->angelleye_ppcp_get_dokan_refund_reason($refund, $args, $vendor_refund);
         $refundable_amount = $this->angelleye_ppcp_get_refundable_amount_by_transaction($order, (array) $angelleye_multi_account_ppcp_parallel_data_map);
@@ -2940,7 +3079,9 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                                     }
                                     $this->angelleye_ppcp_load_paypal($inner_value, $gateway, $order_id, $refund_amount, $refund_reason);
                                     $processed_transaction_id[] = $inner_value['transaction_id'];
-                                    if (!empty($this->paypal_response['id'])) {
+                                    if (is_wp_error($this->paypal_response)) {
+                                        $refund_error_message = $this->paypal_response->get_error_message();
+                                    } elseif (!empty($this->paypal_response['id'])) {
                                         $angelleye_multi_account_ppcp_parallel_data_map[$key][$inner_key]['id'] = $this->paypal_response['id'];
                                         $angelleye_multi_account_ppcp_parallel_data_map[$key][$inner_key]['gross_amount'] = $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
                                         $this->final_refund_amt += (float) $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
@@ -2956,7 +3097,9 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                                 }
                                 $this->angelleye_ppcp_load_paypal($value, $gateway, $order_id, $refund_amount, $refund_reason);
                                 $processed_transaction_id[] = $value['transaction_id'];
-                                if (!empty($this->paypal_response['id'])) {
+                                if (is_wp_error($this->paypal_response)) {
+                                    $refund_error_message = $this->paypal_response->get_error_message();
+                                } elseif (!empty($this->paypal_response['id'])) {
                                     $angelleye_multi_account_ppcp_parallel_data_map[$key]['id'] = $this->paypal_response['id'];
                                     $angelleye_multi_account_ppcp_parallel_data_map[$key]['gross_amount'] = $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
                                     $this->final_refund_amt += (float) $this->paypal_response['seller_payable_breakdown']['gross_amount']['value'];
@@ -2968,6 +3111,10 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                                 }
                             }
                         }
+                    }
+                    if ('' !== $refund_error_message && empty($this->final_refund_amt)) {
+                        // PayPal refused the refund: stop Dokan from approving it.
+                        throw new Exception($refund_error_message);
                     }
                     $order->update_meta_data('_angelleye_multi_account_ppcp_parallel_data_map', $angelleye_multi_account_ppcp_parallel_data_map);
                     $order->update_meta_data('_multi_account_refund_amount', $this->final_refund_amt);
