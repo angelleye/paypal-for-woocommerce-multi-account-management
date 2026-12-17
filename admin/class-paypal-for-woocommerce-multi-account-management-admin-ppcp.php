@@ -1685,6 +1685,13 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             }
         }
 
+        // PayPal refuses the whole order when one account gets 0.00, for example when a
+        // coupon covers all of its items. The keys have to be 0, 1, 2...: with a gap,
+        // purchase_units is sent as an object instead of a list, which PayPal refuses too.
+        $new_payments = array_values(array_filter($new_payments, function ($payment) {
+            return isset($payment['amt']) && round((float) $payment['amt'], $this->decimals) > 0;
+        }));
+
         if (empty($new_payments) && class_exists('AngellEYE_PayPal_PPCP_Log')) {
             // No payee could be resolved for this cart: every item mapped to an
             // account that dropped out of the rules, or the amounts collapsed to
