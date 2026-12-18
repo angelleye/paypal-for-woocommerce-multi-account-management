@@ -3,8 +3,8 @@ Contributors: (angelleye)
 Donate link: https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&hosted_button_id=SG9SQU2GBXJNA
 Tags: paypal, woocommerce, express checkout, micro payments, micro processing, micropayments, microprocessing
 Requires at least: 5.0
-Tested up to: 7.0
-Stable tag: 4.1.2.1
+Tested up to: 7.2
+Stable tag: 4.1.3
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -29,8 +29,21 @@ This plugin allows you to configure multiple accounts and provide rules for when
 
 == Changelog ==
 
-= 4.1.2.1 - 09.18.2026 =
-* Fix - Resolved orders being rejected with "Invalid request data" and left in pending payment when no parallel payee applied to the cart, such as when a coupon cancels the item totals. The single default purchase unit is now sent in the format PayPal expects, and the fallback is recorded in the API log. ([#142](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/pull/142))
+= 4.1.3 - 12.19.2026 =
+* Feature - PPCP orders now show which PayPal account received each part of the payment, with the items, capture, refunded amount and amount left to refund. Orders paid with older versions are read from PayPal. ([#162](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/162))
+* Feature - PPCP accounts that PayPal reports as restricted are now flagged on the accounts list, the site admin is emailed, and payments stop being routed to them until the issue is resolved. ([#148](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/148))
+* Fix - Resolved orders being rejected with "Invalid request data" and left in pending payment when no parallel payee applied to the cart, such as when a coupon cancels the item totals. ([#141](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/141))
+* Fix - Resolved the AMOUNT_MISMATCH error on multi-account payments when a discount coupon applies to several items. ([#146](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/146))
+* Fix - The PPCP payment load balancer now loads PayPal with the merchant ID of the account it picked, and keeps one account per buyer, which fixes payee mismatch errors and 3D Secure on saved cards. ([#150](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/150))
+* Fix - On PPCP orders without shipped items, the tax of each item is now sent to the account that receives the item, instead of all tax going to one account. ([#156](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/156))
+* Fix - PPCP refunds on multi-account, commission and load-balanced orders are now made from the PayPal account that received the payment, including orders paid through the redirect checkout. ([#157](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/157))
+* Fix - A PPCP refund that PayPal refuses now shows the error and is no longer recorded as refunded in WooCommerce. ([#157](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/157))
+* Fix - Refunds of load-balanced PPCP orders paid with older versions now confirm with PayPal which account received the payment, and are made by that account. ([#164](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/164))
+* Fix - Resolved PPCP orders being rejected with "Invalid request data" when a commission rule applies, and when a coupon brings the share of one account to zero. ([#158](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/pull/158))
+* Fix - Partial refunds on multi-account, load-balanced and Dokan vendor orders now refund only the requested amount, with the refund reason. Requires PayPal for WooCommerce 4.6.21 or newer. ([#137](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/137))
+* Fix - Refunding line items or shipping on a multi-account PPCP order now refunds each item from the account that sold it, and the commission from the site owner, instead of taking the amount from the accounts in a fixed order. ([#159](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/pull/159))
+* Fix - Resolved a fatal error during the PPCP account sync with PayPal for WooCommerce 4.6.9+, and enabled vendor accounts are no longer disabled when the main account was connected through PayPal onboarding. ([#144](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/144))
+* Tweak - Hardened security.
 
 = 4.1.2 - 07.08.2026 =
 * Enhancement - In marketplace manager mode, the full (100%) shipping amount is now sent to the site owner. ([#134](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/pull/134))
