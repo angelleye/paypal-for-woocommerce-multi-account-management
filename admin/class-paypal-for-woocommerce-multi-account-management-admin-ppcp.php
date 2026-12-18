@@ -3066,10 +3066,97 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
      * The account the load balancer sent this order to. Empty when the site owner was
      * paid (saved as 'default' by older versions): PayPal for WooCommerce refunds those.
      */
+    /**
+     * Ask PayPal which account received a load-balanced order saved by an older version,
+     * and save the answer on the order so it is asked only once.
+     *
+     * @return array The account to refund as, or an empty array when the main account was
+     *               paid. The saved account when PayPal cannot be asked.
+     */
+    private function angelleye_ppcp_confirm_load_balancer_account($order, $account) {
+        static $confirmed = array();
+        $order_id = $order->get_id();
+        if (isset($confirmed[$order_id])) {
+            return $confirmed[$order_id];
+        }
+        $paypal_order_id = (string) $order->get_meta('_paypal_order_id', true);
+        $environment = $order->get_meta('_enviorment', true);
+        if ('' === $paypal_order_id || !class_exists('AngellEYE_PayPal_PPCP_Payment') || (in_array($environment, array('sandbox', 'live'), true) && ('sandbox' === $environment) !== (bool) $this->is_sandbox)) {
+            return $account;
+        }
+        $payment = AngellEYE_PayPal_PPCP_Payment::instance();
+        $args = array(
+            'method' => 'GET',
+            'timeout' => 60,
+            'headers' => array('Content-Type' => 'application/json', 'Authorization' => '', 'prefer' => 'return=representation', 'PayPal-Request-Id' => $payment->generate_request_id(), 'Paypal-Auth-Assertion' => $payment->angelleye_ppcp_paypalauthassertion()),
+        );
+        $response = $payment->api_request->request($payment->paypal_order_api . rawurlencode($paypal_order_id), $args, 'get_order');
+        $response = json_decode(wp_json_encode($response), true);
+        if (empty($response['purchase_units']) || !is_array($response['purchase_units'])) {
+            return $account;
+        }
+        // The purchase unit of the order's capture, or the only one.
+        $transaction_id = $order->get_transaction_id();
+        $unit = null;
+        foreach ($response['purchase_units'] as $purchase_unit) {
+            $captures = isset($purchase_unit['payments']['captures']) && is_array($purchase_unit['payments']['captures']) ? $purchase_unit['payments']['captures'] : array();
+            foreach ($captures as $capture) {
+                if (!empty($capture['id']) && ('' === $transaction_id || $capture['id'] === $transaction_id)) {
+                    $unit = $purchase_unit;
+                    $unit['capture_id'] = $capture['id'];
+                    break 2;
+                }
+            }
+        }
+        if (null === $unit) {
+            return $account;
+        }
+        $payee_merchant_id = isset($unit['payee']['merchant_id']) ? $unit['payee']['merchant_id'] : '';
+        $payee_email = isset($unit['payee']['email_address']) ? $unit['payee']['email_address'] : '';
+        if ('' === $payee_merchant_id && '' === $payee_email) {
+            return $account;
+        }
+        if ('' !== $payee_merchant_id && $payee_merchant_id === $this->merchant_id) {
+            // The main account was paid: PayPal for WooCommerce refunds it.
+            $order->delete_meta_data('_angelleye_payment_load_balancer_account');
+            $order->add_order_note(__('PayPal shows that this payment was received by the main account, not the load balancer account saved on the order. Refunds are made by the main account.', 'paypal-for-woocommerce-multi-account-management'));
+            $order->save();
+            $confirmed[$order_id] = array();
+            return array();
+        }
+        $is_saved_account = ('' !== $payee_merchant_id && $payee_merchant_id === $account['merchant_id']) || ('' !== $payee_email && (strtolower($payee_email) === strtolower($account['merchant_id']) || (isset($account['email']) && strtolower($payee_email) === strtolower($account['email']))));
+        if (!$is_saved_account) {
+            // Another account was paid: refund as that one.
+            $account = array(
+                'multi_account_id' => '' !== $payee_merchant_id ? $payee_merchant_id : $payee_email,
+                'merchant_id' => '' !== $payee_merchant_id ? $payee_merchant_id : $payee_email,
+                'email' => $payee_email,
+                'is_api_set' => '',
+            );
+            /* translators: %s: PayPal merchant ID or email */
+            $order->add_order_note(sprintf(__('PayPal shows that this payment was received by %s, not the load balancer account saved on the order. Refunds are made by that account.', 'paypal-for-woocommerce-multi-account-management'), '' !== $payee_email ? $payee_email : $payee_merchant_id));
+        } elseif ('' !== $payee_merchant_id) {
+            $account['merchant_id'] = $payee_merchant_id;
+        }
+        $account['transaction_id'] = $unit['capture_id'];
+        $order->update_meta_data('_angelleye_payment_load_balancer_account', $account);
+        $order->save();
+        $confirmed[$order_id] = $account;
+        return $account;
+    }
+
     private function angelleye_ppcp_get_order_load_balancer_account($order) {
         $account = $order->get_meta('_angelleye_payment_load_balancer_account', true);
         if (!is_array($account) || empty($account['merchant_id']) || in_array($account['merchant_id'], array('default', $this->merchant_id), true)) {
             return array();
+        }
+        if (empty($account['transaction_id'])) {
+            // Saved by 4.1.2 or older from the buyer's session, which is not always the
+            // account PayPal paid: confirm it before refunding.
+            $account = $this->angelleye_ppcp_confirm_load_balancer_account($order, $account);
+            if (empty($account)) {
+                return array();
+            }
         }
         if (empty($account['multi_account_id'])) {
             $account['multi_account_id'] = $account['merchant_id'];
