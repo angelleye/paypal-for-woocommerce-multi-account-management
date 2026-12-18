@@ -126,6 +126,7 @@ class Paypal_For_Woocommerce_Multi_Account_Management {
         //require_once plugin_dir_path(dirname(__FILE__)) . 'admin/class-paypal-for-woocommerce-multi-account-management-admin-paypal-standard.php';
         require_once plugin_dir_path(dirname(__FILE__)) . '/template/sidebar-process.php';
         require_once plugin_dir_path(dirname(__FILE__)) . 'admin/class-paypal-for-woocommerce-multi-account-management-admin-ppcp.php';
+        require_once plugin_dir_path(dirname(__FILE__)) . 'admin/class-paypal-for-woocommerce-multi-account-management-ppcp-order-payments.php';
 
         $this->loader = new Paypal_For_Woocommerce_Multi_Account_Management_Loader();
     }
@@ -175,6 +176,10 @@ class Paypal_For_Woocommerce_Multi_Account_Management {
         $this->loader->add_action('load-settings_page_paypal-for-woocommerce', $plugin_admin, 'angelleye_add_screen_option', 10);
         $order_summary = new Paypal_For_Woocommerce_Multi_Account_Management_Payment_Hooks($this->get_plugin_name(), $this->get_version());
         $this->loader->add_action('add_meta_boxes', $order_summary, 'setupMetaBoxes', 11, 3);
+        $ppcp_order_payments = new Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Order_Payments($this->get_plugin_name(), $this->get_version());
+        $this->loader->add_action('add_meta_boxes', $ppcp_order_payments, 'add_meta_box', 30, 2);
+        $this->loader->add_action('wp_ajax_' . Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Order_Payments::AJAX_ACTION, $ppcp_order_payments, 'ajax_check_with_paypal');
+        $this->loader->add_action('woocommerce_order_refunded', $ppcp_order_payments, 'clear_snapshot', 20, 1);
         $express_checkout = new Paypal_For_Woocommerce_Multi_Account_Management_Admin_Express_Checkout($this->get_plugin_name(), $this->get_version());
         $paypal_payflow = new Paypal_For_Woocommerce_Multi_Account_Management_Admin_PayPal_Payflow($this->get_plugin_name(), $this->get_version());
         $angelleye_ppcp = new Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP($this->get_plugin_name(), $this->get_version());

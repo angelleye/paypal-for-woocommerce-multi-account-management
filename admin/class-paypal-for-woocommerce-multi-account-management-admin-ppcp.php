@@ -2198,6 +2198,13 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             if (isset($capture['amount']['value'])) {
                 $capture_data['capture_amount'] = $capture['amount']['value'];
             }
+            if (!empty($capture['status'])) {
+                $capture_data['capture_status'] = $capture['status'];
+            }
+            // What this account was paid for, shown on the order screen.
+            $unit_details = Paypal_For_Woocommerce_Multi_Account_Management_PPCP_Order_Payments::get_unit_details($purchase_unit);
+            $capture_data['breakdown'] = $unit_details['breakdown'];
+            $capture_data['paypal_items'] = $unit_details['items'];
             $is_found = false;
             foreach ($ec_parallel_data_map as $key => $account) {
                 if ('always' === $key) {
