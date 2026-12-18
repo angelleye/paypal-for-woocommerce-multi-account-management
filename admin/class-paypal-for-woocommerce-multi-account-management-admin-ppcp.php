@@ -975,6 +975,9 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                         $shippingamt = isset($this->shipping_array[$product_id]) ? $this->shipping_array[$product_id] : '0.00';
                         $taxamt = $this->angelleye_ppcp_take_item_tax($product_id);
                         $final_total = AngellEYE_Gateway_Paypal::number_format($item_total + $shippingamt + $taxamt, $order);
+                        // What the buyer paid for this line (item after discount, plus its tax), before
+                        // the commissions are taken. Refunds of the line use it to find this account's part.
+                        $refund_line_gross = AngellEYE_Gateway_Paypal::number_format($item_total + $taxamt, $order);
                         // When "100% shipping to site owner" is enabled, move the full
                         // per-item shipping from the seller account to the default/owner
                         // account. Done before the commission block so it applies even
@@ -1114,6 +1117,11 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                             $custom_param['order_item_id'] = $cart_item_key;
                             $custom_param = json_encode($custom_param);
                         }
+                        $this->map_item_with_account[$product_id]['refund_lines'][$cart_item_key] = array(
+                            'gross' => $refund_line_gross,
+                            'net' => AngellEYE_Gateway_Paypal::number_format($final_total - $shippingamt, $order),
+                            'shipping' => AngellEYE_Gateway_Paypal::number_format($shippingamt, $order),
+                        );
                         $this->final_grand_total = $this->final_grand_total + $final_total;
                         $Payment = array(
                             'amt' => AngellEYE_Gateway_Paypal::number_format($final_total,$order),
@@ -1276,6 +1284,9 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                         $shippingamt = isset($this->shipping_array[$product_id]) ? $this->shipping_array[$product_id] : '0.00';
                         $taxamt = $this->angelleye_ppcp_take_item_tax($product_id);
                         $final_total = AngellEYE_Gateway_Paypal::number_format($item_total + $shippingamt + $taxamt);
+                        // What the buyer paid for this line (item after discount, plus its tax), before
+                        // the commissions are taken. Refunds of the line use it to find this account's part.
+                        $refund_line_gross = AngellEYE_Gateway_Paypal::number_format($item_total + $taxamt, $order);
                         // See the order-based path above: move 100% of the per-item
                         // shipping to the default/owner account when the option is on.
                         if ($this->global_ec_full_shipping_to_owner == 'on' && $shippingamt > 0) {
@@ -1399,6 +1410,11 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
                                 $discount_amt = 0;
                             }
                         }
+                        $this->map_item_with_account[$product_id]['refund_lines'][$cart_item_key] = array(
+                            'gross' => $refund_line_gross,
+                            'net' => AngellEYE_Gateway_Paypal::number_format($final_total - $shippingamt, $order),
+                            'shipping' => AngellEYE_Gateway_Paypal::number_format($shippingamt, $order),
+                        );
                         $this->final_grand_total = $this->final_grand_total + $final_total;
                         $Payment = array(
                             'amt' => AngellEYE_Gateway_Paypal::number_format($final_total),
@@ -2346,13 +2362,22 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
             return $this->angelleye_ppcp_partial_refund_error();
         }
         $refundable_amount = $this->angelleye_ppcp_get_refundable_amount_by_transaction($order, $parallel_data_map);
+        // A refund of line items or shipping: refund each line from the account that sold it.
+        $refund_plan = ($remaining_refund !== null) ? $this->angelleye_ppcp_get_line_item_refund_plan($order, $parallel_data_map, $remaining_refund, $refundable_amount) : null;
         $accounts = $this->angelleye_ppcp_get_map_accounts($parallel_data_map);
         foreach ($accounts as $key => $account) {
             if (empty($account['transaction_id']) || in_array($account['transaction_id'], $processed_transaction_id, true)) {
                 continue;
             }
             $processed_transaction_id[] = $account['transaction_id'];
-            $refund_amount = $this->angelleye_ppcp_allocate_refund_amount($account, $remaining_refund, $refundable_amount);
+            if (is_array($refund_plan)) {
+                $refund_amount = isset($refund_plan[$account['transaction_id']]) ? $refund_plan[$account['transaction_id']] : 0;
+                if ($refund_amount <= 0) {
+                    continue;
+                }
+            } else {
+                $refund_amount = $this->angelleye_ppcp_allocate_refund_amount($account, $remaining_refund, $refundable_amount);
+            }
             if ($refund_amount === false) {
                 continue;
             }
@@ -2567,6 +2592,193 @@ class Paypal_For_Woocommerce_Multi_Account_Management_Admin_PPCP {
      * requested amount is unknown), a positive float to refund partially, or false
      * when this capture should be skipped because the refund is already satisfied.
      */
+    /**
+     * Split a refund of line items and shipping between the captures of the accounts
+     * that were paid for them.
+     *
+     * Each refunded line goes to the account that sold the product, in the proportion
+     * that account received when the order was paid; the commission part goes to the
+     * site owner and commission accounts. Refunded shipping follows each account's
+     * shipping share. What the refunded lines do not explain (fees, an amount typed in
+     * by hand) is taken from the captures in the usual order.
+     *
+     * @return array|null Amount to refund per PayPal capture id, or null when the refund
+     *                    has no line items or shipping, or the captured amounts are unknown.
+     */
+    public function angelleye_ppcp_get_line_item_refund_plan($order, $parallel_data_map, $remaining_refund, $refundable_amount) {
+        if (!is_a($order, 'WC_Order') || empty($refundable_amount) || $remaining_refund === null || $remaining_refund <= 0) {
+            return null;
+        }
+        // The refund being processed: WooCommerce saves it just before calling the gateway.
+        $refund = null;
+        foreach ($order->get_refunds() as $order_refund) {
+            if (!$refund || $order_refund->get_id() > $refund->get_id()) {
+                $refund = $order_refund;
+            }
+        }
+        if (!$refund || abs((float) $refund->get_amount() - $remaining_refund) > 0.009) {
+            return null;
+        }
+        $refunded_lines = array();
+        foreach ($refund->get_items('line_item') as $refund_item) {
+            $amount = abs((float) $refund_item->get_total()) + abs((float) $refund_item->get_total_tax());
+            if ($amount <= 0) {
+                continue;
+            }
+            $order_item = $order->get_item((int) $refund_item->get_meta('_refunded_item_id', true));
+            $refunded_lines[] = array(
+                'product_ids' => array_filter(array(
+                    $order_item ? $order_item->get_variation_id() : $refund_item->get_variation_id(),
+                    $order_item ? $order_item->get_product_id() : $refund_item->get_product_id(),
+                )),
+                'amount' => $amount,
+            );
+        }
+        $refunded_shipping = 0;
+        foreach ($refund->get_items('shipping') as $refund_item) {
+            $refunded_shipping += abs((float) $refund_item->get_total()) + abs((float) $refund_item->get_total_tax());
+        }
+        if (empty($refunded_lines) && $refunded_shipping <= 0) {
+            return null;
+        }
+        $available = $refundable_amount;
+        $plan = array();
+        $pool = 0;
+        $unexplained = $remaining_refund;
+        $take = function ($transaction_id, $amount) use (&$available, &$plan) {
+            if (empty($transaction_id) || !isset($available[$transaction_id]) || $amount <= 0) {
+                return 0;
+            }
+            $amount = round(min($amount, max(0, $available[$transaction_id])), $this->decimals);
+            if ($amount <= 0) {
+                return 0;
+            }
+            $available[$transaction_id] = round($available[$transaction_id] - $amount, $this->decimals);
+            $plan[$transaction_id] = round((isset($plan[$transaction_id]) ? $plan[$transaction_id] : 0) + $amount, $this->decimals);
+            return $amount;
+        };
+        $vendor_accounts = array();
+        foreach ($parallel_data_map as $key => $value) {
+            if ('always' !== $key && 'primary' !== $key && is_array($value) && !empty($value['transaction_id']) && isset($value['multi_account_id']) && 'default' !== $value['multi_account_id']) {
+                $vendor_accounts[$key] = $value;
+            }
+        }
+        foreach ($refunded_lines as $line) {
+            $unexplained -= $line['amount'];
+            $account = null;
+            foreach ($line['product_ids'] as $product_id) {
+                if (isset($vendor_accounts[$product_id])) {
+                    $account = $vendor_accounts[$product_id];
+                    break;
+                }
+            }
+            if (!$account) {
+                // The site owner's own product: refunded from the site owner's capture.
+                $pool += $line['amount'];
+                continue;
+            }
+            $share = $this->angelleye_ppcp_get_account_line_share($account);
+            $account_part = round($line['amount'] * $share, $this->decimals);
+            $taken = $take($account['transaction_id'], $account_part);
+            // The commission part, and what the capture no longer has, come from the site owner first.
+            $pool += $line['amount'] - $taken;
+        }
+        if ($refunded_shipping > 0) {
+            $unexplained -= $refunded_shipping;
+            $order_shipping = (float) $order->get_shipping_total();
+            $vendor_shipping_total = 0;
+            foreach ($vendor_accounts as $account) {
+                $account_shipping = $this->angelleye_ppcp_get_account_shipping($account);
+                if ($order_shipping <= 0 || $account_shipping <= 0) {
+                    continue;
+                }
+                $account_part = round(min($refunded_shipping, $refunded_shipping * $account_shipping / $order_shipping), $this->decimals);
+                $account_part = min($account_part, round($refunded_shipping - $vendor_shipping_total, $this->decimals));
+                $taken = $take($account['transaction_id'], $account_part);
+                $vendor_shipping_total += $taken;
+            }
+            $pool += max(0, $refunded_shipping - $vendor_shipping_total);
+        }
+        // Commission and the site owner's own lines: site owner and commission accounts first.
+        $vendor_transaction_ids = array_values(array_unique(array_column($vendor_accounts, 'transaction_id')));
+        $owner_first = array();
+        foreach ($this->angelleye_ppcp_get_map_accounts($parallel_data_map) as $account) {
+            if (!empty($account['transaction_id']) && !in_array($account['transaction_id'], $vendor_transaction_ids, true)) {
+                $owner_first[] = $account['transaction_id'];
+            }
+        }
+        $vendors_last = $vendor_transaction_ids;
+        foreach (array_merge($owner_first, $vendors_last) as $transaction_id) {
+            if ($pool <= 0) {
+                break;
+            }
+            $pool = round($pool - $take($transaction_id, $pool), $this->decimals);
+        }
+        // Fees, an amount typed in by hand, or what a capture could not cover: usual order.
+        $unexplained = round($unexplained + $pool, $this->decimals);
+        foreach ($this->angelleye_ppcp_get_map_accounts($parallel_data_map) as $account) {
+            if ($unexplained <= 0) {
+                break;
+            }
+            if (!empty($account['transaction_id'])) {
+                $unexplained = round($unexplained - $take($account['transaction_id'], $unexplained), $this->decimals);
+            }
+        }
+        // Never refund more than was requested.
+        $over = round(array_sum($plan) - $remaining_refund, $this->decimals);
+        if ($over > 0) {
+            foreach (array_reverse(array_keys($plan)) as $transaction_id) {
+                $reduce = min($over, $plan[$transaction_id]);
+                $plan[$transaction_id] = round($plan[$transaction_id] - $reduce, $this->decimals);
+                $over = round($over - $reduce, $this->decimals);
+                if ($over <= 0) {
+                    break;
+                }
+            }
+        }
+        return $plan;
+    }
+
+    /**
+     * The part of a refunded line that belongs to the vendor account: what the account
+     * received for its lines divided by what the buyer paid for them. Orders paid before
+     * this was recorded fall back to the commission percentage.
+     */
+    private function angelleye_ppcp_get_account_line_share($account) {
+        $gross = 0;
+        $net = 0;
+        if (!empty($account['refund_lines']) && is_array($account['refund_lines'])) {
+            foreach ($account['refund_lines'] as $line) {
+                $gross += isset($line['gross']) ? (float) $line['gross'] : 0;
+                $net += isset($line['net']) ? (float) $line['net'] : 0;
+            }
+        }
+        if ($gross > 0) {
+            return max(0, min(1, $net / $gross));
+        }
+        if (!empty($account['is_commission_enable']) && !empty($account['ppcp_site_owner_commission'])) {
+            return max(0, min(1, 1 - ((float) $account['ppcp_site_owner_commission'] / 100)));
+        }
+        return 1;
+    }
+
+    /**
+     * The shipping the vendor account received when the order was paid.
+     */
+    private function angelleye_ppcp_get_account_shipping($account) {
+        if (!empty($account['refund_lines']) && is_array($account['refund_lines'])) {
+            $shipping = 0;
+            foreach ($account['refund_lines'] as $line) {
+                $shipping += isset($line['shipping']) ? (float) $line['shipping'] : 0;
+            }
+            return $shipping;
+        }
+        if ('on' === $this->global_ec_full_shipping_to_owner) {
+            return 0;
+        }
+        return isset($account['shipping_cost']) ? (float) $account['shipping_cost'] : 0;
+    }
+
     public function angelleye_ppcp_allocate_refund_amount($value, $remaining_refund, $refundable_amount) {
         $transaction_id = is_array($value) && isset($value['transaction_id']) ? $value['transaction_id'] : '';
         $is_known = is_array($value) && isset($value['capture_amount']) && isset($refundable_amount[$transaction_id]);
