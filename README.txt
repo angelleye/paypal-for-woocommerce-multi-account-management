@@ -4,7 +4,7 @@ Donate link: https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&hosted_button_i
 Tags: paypal, woocommerce, express checkout, micro payments, micro processing, micropayments, microprocessing
 Requires at least: 5.0
 Tested up to: 7.2
-Stable tag: 4.1.3
+Stable tag: 4.1.4
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
 
@@ -28,6 +28,9 @@ If you are selling both high priced and low priced products on your site, you ma
 This plugin allows you to configure multiple accounts and provide rules for when to use each account based on order data.
 
 == Changelog ==
+
+= 4.1.4 - 12.21.2026 =
+* Security - Hardened security. We recommend updating to this version.
 
 = 4.1.3 - 12.19.2026 =
 * Feature - PPCP orders now show which PayPal account received each part of the payment, with the items, capture, refunded amount and amount left to refund. Orders paid with older versions are read from PayPal. ([#162](https://github.com/angelleye/paypal-for-woocommerce-multi-account-management/issues/162))
